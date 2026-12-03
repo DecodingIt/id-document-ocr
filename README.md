@@ -1,206 +1,205 @@
 # ID Document OCR
 
-A Python API for extracting structured fields from ID-card images using ONNX-based corner detection, OpenCV perspective correction, and Arabic PaddleOCR.
+A Python API that aligns ID-card images with an ONNX corner detector and OpenCV, recognizes Arabic text with local PaddleOCR, and returns structured fields.
 
-This project is a prototype for local evaluation with synthetic documents. Extraction uses layout-specific heuristics, and results require human verification. It does not verify document authenticity or identity.
+This is a prototype for private evaluation using synthetic documents. Security regression tests pass, but full model inference, accuracy, dependency resolution for the OCR stack, and container deployment still require validation. It does not authenticate documents or verify identities.
 
-## Features
-
-- Accepts one image per request through a FastAPI endpoint.
-- Detects document corners and corrects perspective before recognition.
-- Runs Arabic text recognition through PaddleOCR in the application process.
-- Extracts a national number, gender, date of birth, birthplace, and Arabic name when the expected text patterns match.
-- Returns JSON and appends extraction records to a local CSV file.
-- Includes a Dockerfile and Docker Compose configuration.
-
-No Gemini, Chandra, vLLM, or RunPod service is used by the current application. Some service names still reflect an older implementation.
-
-## Architecture
+## Processing pipeline
 
 ```mermaid
 flowchart LR
-    A[Image upload] --> B[FastAPI]
-    B --> C[Pillow RGB decoding]
-    C --> D[ONNX corner detector]
-    D --> E[OpenCV perspective correction]
-    E --> F[Arabic PaddleOCR]
-    F --> G[Heuristic field parsing]
-    G --> H[JSON response]
-    G --> I[Local CSV]
+    A[Authenticated image upload] --> B[Size and image validation]
+    B --> C[ONNX corner detector]
+    C --> D[OpenCV perspective correction]
+    D --> E[Local Arabic PaddleOCR]
+    E --> F[Heuristic field parsing]
+    F --> G[JSON response]
+    F -. Optional .-> H[Local CSV]
 ```
 
-The image processor resizes and pads the image to a 224 × 224 model input, normalizes it, and maps predicted corner heatmaps back to the original image. It then applies a perspective transform with a target height of 1,024 pixels and 15 pixels of padding on each side. Output width depends on the predicted aspect ratio.
+- One JPEG or PNG per request; other formats and multi-frame images are rejected.
+- Model input is resized and padded to 224 × 224 pixels.
+- Predicted corners are checked for bounds, convexity, minimum area and edge lengths.
+- Perspective correction uses a 1,024-pixel document height with 15-pixel padding. The aspect ratio is bounded between 0.25 and 4.
+- Arabic PaddleOCR uses explicit local model directories and CPU inference.
+- A single inference lock serializes model initialization and processing, including when a client disconnects during native inference.
+- CSV persistence is disabled by default. No remote Gemini, vLLM, Chandra or RunPod service is used.
 
-Image processing and OCR are dispatched to worker threads. OCR and ONNX objects are initialized during module import and shared across requests. CSV access uses a process-local threading lock; it is not coordinated across multiple server processes.
+## Project structure
 
 ```text
-api/
-  main.py                 FastAPI application and CORS settings
-  routes.py               Extraction and record retrieval endpoints
-  dependencies.py         Shared OCR and image-processing objects
-services/
-  image_service.py        Corner inference and perspective correction
-  paddle_service.py       PaddleOCR wrapper
-  data_service.py         Field parsing and CSV persistence
-models/
-  corner_detector.onnx    Required corner-detection model
-config.py                 Output and ONNX model paths
-main.py                   Application entry point
-requirements.txt          Python dependency declarations
-setup_models.py           Separate Paddle model downloader; see limitations
+api/main.py                 Application factory; requires a private API key
+api/security.py             Authentication and request limits before upload parsing
+api/routes.py               Image validation, extraction and record endpoints
+api/dependencies.py         Lazy, cached model initialization
+services/image_service.py   ONNX inference and bounded perspective correction
+services/paddle_service.py  Local PaddleOCR wrapper
+services/data_service.py    Field parsing and optional CSV storage
+config.py                   Configuration and resource limits
+main.py                     Application entry point
+setup_models.py             Checksum-required model download helper
+tests/test_security.py      Synthetic security regression tests
+requirements.txt            Application dependencies
+requirements-test.txt       Lightweight test dependencies
 Dockerfile
 docker-compose.yml
 ```
 
-## Setup for local evaluation
+Model binaries, identity records, credentials, generated caches and prior Git history are excluded from this source distribution. No license file or independently verified corner-model provenance has been supplied; establish redistribution permissions before sharing models or assigning a project license.
 
-Python 3.11 is the version selected by the Dockerfile. Installation and end-to-end inference have not been independently verified for this snapshot. Native dependency and platform compatibility must be checked in your environment.
+## Local setup
 
-From the project root, create a virtual environment:
+Use Python 3.11, matching the Dockerfile. Run commands from the project root.
 
-```bash
-python -m venv .venv
-```
-
-Activate it on Windows PowerShell:
+Create and activate a virtual environment on Windows PowerShell:
 
 ```powershell
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-```
-
-Or on Linux/macOS:
-
-```bash
-source .venv/bin/activate
-```
-
-Install the declared dependencies:
-
-```bash
 python -m pip install -r requirements.txt
 python -m pip check
 ```
 
-The dependency list pins `paddleocr==2.7.3`, constrains NumPy to `<2.0.0`, and otherwise largely uses minimum versions. There is no lockfile or verified compatibility matrix. The application directly uses FastAPI, Uvicorn, python-multipart, Pillow, NumPy, OpenCV, ONNX Runtime, and PaddleOCR/PaddlePaddle. `httpx`, `pypdfium2`, and `paddle2onnx` are declared but not directly imported by the current source.
+On Linux/macOS, activate it with `source .venv/bin/activate` instead.
 
-### Models
+The OCR stack retains `paddleocr==2.7.3`, constrains PaddlePaddle to `>=2.6.1,<3.0`, NumPy to `>=1.26,<2.0`, and headless OpenCV to `>=4.8,<4.12`. These constraints reduce unintended major-version changes; they are not a validated full dependency lockfile or vulnerability clearance. Installation of the complete OCR stack has not been tested for this revision.
 
-Model binaries are intentionally excluded from this clean source distribution. For private local evaluation, supply your existing corner detector separately; confirm its provenance and redistribution terms before sharing it. Ensure `models/corner_detector.onnx` exists, or set `ONNX_MODEL_PATH` to an existing model file. No downloader or training procedure for this model is included. Its provenance and redistribution terms need to be documented.
+### Supply local models
 
-The OCR wrapper constructs `PaddleOCR(use_angle_cls=True, lang='ar')` without explicit model directories. Initial startup may download PaddleOCR models and requires a writable cache. The application does not send images to a remote OCR API, but fully offline startup is not established.
+For private evaluation, copy your existing model files into this structure without uploading them to GitHub:
 
-`setup_models.py` downloads models into `models/paddle/`; the OCR wrapper does not reference those directories. The script also disables TLS certificate verification and has inadequate archive-extraction safeguards. It is not part of this setup procedure and should be corrected before use.
+```text
+models/
+  corner_detector.onnx
+  paddle/
+    det/inference.pdmodel
+    det/inference.pdiparams
+    rec/inference.pdmodel
+    rec/inference.pdiparams
+    cls/inference.pdmodel
+    cls/inference.pdiparams
+```
+
+Each Paddle directory may also contain `inference.pdiparams.info`. Missing model files cause extraction to fail with a generic HTTP 503; they are not downloaded automatically by application code. Compatibility and fully offline inference must still be verified with the actual model files and installed Paddle libraries.
+
+The optional downloader requires a trusted SHA-256 digest for **each source archive**:
+
+```text
+python setup_models.py --det-sha256 <trusted-detection-archive-digest> --rec-sha256 <trusted-recognition-archive-digest> --cls-sha256 <trusted-classifier-archive-digest>
+```
+
+The values above are placeholders, not runnable checksums. No independently verified vendor checksums are bundled. Obtain them through a trusted channel; hashing an untrusted download and accepting that hash does not establish authenticity. Existing model directories are never overwritten by the helper. It uses certificate-verified HTTPS, refuses redirects, bounds download size/time, verifies the digest, and copies only expected regular model files from a validated archive. It does not use general-purpose `extractall`.
+
+### Set a private key and start
+
+Generate a fresh key in your PowerShell session without printing it:
+
+```powershell
+$env:ID_OCR_API_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+python -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log
+```
+
+Linux/macOS equivalent:
+
+```bash
+export ID_OCR_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+python -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log
+```
+
+Keep the key private. Do not commit it, put it in a URL, or share screenshots containing it. Restarting with a different key invalidates the previous key. Clients must send `Authorization: Bearer <key>`. Startup refuses a missing, short, whitespace-containing or non-ASCII key. Interactive documentation and OpenAPI endpoints are disabled, and CORS is not enabled. A browser frontend needs a separately reviewed same-origin/proxy integration.
 
 ### Configuration
 
-| Environment variable | Default | Purpose |
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `OUTPUT_PATH` | `/app/data` | CSV output directory, created at import time |
-| `ONNX_MODEL_PATH` | `models/corner_detector.onnx` | Corner detector path, relative to the working directory unless absolute |
+| `ID_OCR_API_KEY` | Required | Random private key, at least 32 ASCII characters with no whitespace |
+| `STORE_RECORDS` | `false` | Set exactly `true` (case-insensitive) to enable CSV writes and record retrieval |
+| `OUTPUT_PATH` | `./local-test-data` | Output directory for optional records; Docker defaults to `/app/data` |
+| `ONNX_MODEL_PATH` | `models/corner_detector.onnx` | Existing corner detector |
+| `PADDLE_MODEL_PATH` | `models/paddle` | Existing `det`, `rec` and `cls` directories |
 
-For local use, select an empty directory for synthetic test records. On PowerShell:
-
-```powershell
-$env:OUTPUT_PATH = Join-Path (Get-Location) 'local-test-data'
-```
-
-On Linux/macOS:
-
-```bash
-export OUTPUT_PATH="$PWD/local-test-data"
-```
-
-Environment variables must be set before starting the application. The code does not load a `.env` file. CORS origins are hardcoded in `api/main.py`.
-
-Start a single worker bound to localhost:
-
-```bash
-python -m uvicorn main:app --host 127.0.0.1 --port 8000
-```
-
-Interactive API documentation: <http://127.0.0.1:8000/docs>.
+Set variables before startup. The Python application does not load `.env` files. Relative paths resolve from the working directory. Use exactly one application worker when persistence is enabled; CSV locks do not coordinate multiple processes.
 
 ### Docker
 
-The Dockerfile uses Python 3.11 and installs `libgl1`, `libglib2.0-0`, and `libgomp1`. For an isolated local evaluation with synthetic inputs:
+Supply the model directory and export `ID_OCR_API_KEY` as above, then:
 
 ```bash
-docker build -t id-document-ocr .
-docker volume create id-ocr-test-data
-docker run --rm -p 127.0.0.1:8000:8000 -v id-ocr-test-data:/app/data id-document-ocr
+docker compose up --build
 ```
 
-This command uses a separate data volume. Model downloads may still occur when the container starts. The supplied Compose configuration instead mounts `./data`, publishes port 8000 without a localhost restriction, and provides a Hugging Face cache volume that the current application does not reference. Review that configuration before using it.
+Compose binds to localhost, disables record storage, mounts models read-only, uses a non-root user and a read-only filesystem, drops capabilities, and provides a bounded temporary filesystem. Model binaries are excluded from the build context. This configuration has been reviewed but not built or run in this environment. Native OCR libraries may need additional writable cache locations; verify them explicitly before deployment.
 
 ## API
 
+All HTTP routes require the private key. The key grants access to the whole service; this is a single-operator design, not multi-user authorization.
+
 ### `POST /extract/`
 
-Send an image as multipart form field `file`. Use synthetic test documents only:
+Send multipart form field `file` with content type `image/png` or `image/jpeg`. PowerShell example, using a synthetic document you created:
 
-```bash
-curl -X POST http://127.0.0.1:8000/extract/ -F "file=@synthetic-id.png;type=image/png"
+```powershell
+curl.exe -H "Authorization: Bearer $env:ID_OCR_API_KEY" -F "file=@synthetic-id.png;type=image/png" http://127.0.0.1:8000/extract/
 ```
 
-On Windows PowerShell, use `curl.exe` if `curl` resolves to a PowerShell alias.
+The response contains:
 
-Illustrative response shape; placeholders do not represent a measured OCR result:
+| Key | Meaning |
+| --- | --- |
+| `scan_id` | Generated UUID |
+| `filename` | Generated `<UUID>.image` label; original uploaded filename is discarded |
+| `timestamp` | UTC ISO timestamp with offset |
+| `extracted_data` | Parsed fields listed below |
+| `csv_save_status` | `Disabled` by default, or `Success` when storage is explicitly enabled |
 
-```json
-{
-  "scan_id": "<generated UUID>",
-  "filename": "synthetic-id.png",
-  "extracted_data": {
-    "National_Number": "N/A",
-    "Gender": "N/A",
-    "Date_of_Birth": "N/A",
-    "Place_of_Birth": "N/A",
-    "English_Name": "N/A",
-    "Arabic_Name": "N/A"
-  },
-  "timestamp": "<server-local ISO timestamp without timezone offset>",
-  "csv_save_status": "Success"
-}
-```
+Extracted fields:
 
 | Field | Current behavior |
 | --- | --- |
-| `National_Number` | First standalone sequence of 10 digits; no checksum or identity validation |
-| `Gender` | Recognizes specific reversed Arabic tokens |
-| `Date_of_Birth` | First `DD/MM/YYYY`, `DD-MM-YYYY`, or `DD.MM.YYYY`-shaped match; no calendar validation |
-| `Place_of_Birth` | Matches a reversed Arabic birth-label pattern and reverses the captured token |
-| `Arabic_Name` | Matches one reversed Arabic name-label spelling and may append the next Arabic line |
-| `English_Name` | Always `N/A`; extraction is not implemented |
+| `National_Number` | First standalone ten-digit sequence; no checksum or identity validation |
+| `Gender` | Specific reversed Arabic male/female tokens |
+| `Date_of_Birth` | First date-shaped match, validated as a calendar date; original separator retained |
+| `Place_of_Birth` | Reversed Arabic label pattern and captured birthplace token |
+| `Arabic_Name` | Reversed Arabic name-label pattern, optionally followed by another Arabic line |
+| `English_Name` | Always `N/A`; not implemented |
 
-Unmatched fields use `N/A`. A successful HTTP response is not evidence that the image contains an ID or that its fields are correct. Empty recognized text can still produce a successful response with placeholders. CSV write failures are returned in `csv_save_status` and do not automatically change the HTTP success status.
+Unmatched fields are `N/A`. A successful response does not establish that the image contains an ID or that its fields are correct. Calendar validation does not validate age, a future date or the meaning of the matched date.
 
-Non-image content types and undecodable images normally return HTTP 400. Preprocessing, OCR, and parsing exceptions return HTTP 500. A missing multipart field is handled by FastAPI request validation. There is no PDF or batch-upload endpoint.
+### `GET /records/?limit=100&offset=0`
 
-### `GET /records/`
+Returns `{"records": [...]}` only when `STORE_RECORDS=true`. The maximum page size is 100; stored CSV keys use spaces, for example `National Number`. A missing CSV produces an empty list. Malformed headers/rows, oversized storage, and read failures produce a generic HTTP 503 without returning file contents or internal errors.
 
-Returns `{"records": [...]}` containing all rows read from the CSV. CSV field names contain spaces, such as `National Number`, unlike the extraction response's underscore-separated names. A missing CSV produces an empty list. There is no pagination, authentication, or per-user record filtering.
+### Limits and status codes
 
-## Privacy and security limitations
+- Image file: at most 8 MiB; total HTTP body: at most 8 MiB + 64 KiB.
+- Image dimensions: at least 32 pixels per side and at most 12 million pixels in total.
+- Body receipt: 30-second deadline; at most two admitted authenticated HTTP requests per process.
+- Inference: one active request per process; busy calls receive HTTP 503 instead of accumulating an inference queue.
+- Optional CSV: at most 1,000 records, maximum 1,024 characters per cell, and reads refused above 10 MiB. No automatic retention or deletion is implemented.
+- HTTP 401: absent/invalid key; 400: invalid image/request; 408: body timeout; 413: size limit; 422: no readable text or request validation failure; 503: busy, processing failure or storage failure; 404: disabled record endpoint.
 
-Do not expose the current service publicly or use it with real identity documents without addressing these issues:
+Responses use `Cache-Control: no-store`. Public errors do not include underlying exception strings. OCR text is not logged by application code, PaddleOCR logging is disabled, and original uploaded filenames are not persisted. Optional CSV values are neutralized for common spreadsheet-formula prefixes. None of these controls prevents an authorized client from deliberately exporting returned data.
 
-- Both endpoints are unauthenticated. CORS is not an authentication mechanism.
-- Raw OCR text is logged at INFO level, and parsed identity fields and uploaded filenames are stored in plaintext CSV.
-- No application-level upload-size limit, rate limit, retention policy, deletion endpoint, or bounded inference queue is implemented.
-- Some error responses include internal exception details.
-- Filenames are written to CSV without spreadsheet-formula neutralization.
-- Shared OCR concurrency and multi-process CSV writes need explicit handling and testing.
+## Tests and verification
 
-The application does not explicitly save uploaded image bytes, but upload handling can use temporary storage. Do not treat it as a guaranteed memory-only processing system.
+Use a separate test environment to avoid altering an OCR installation:
 
-Before sharing source, remove real records, credentials, personal metadata, and unnecessary generated files from both the working tree and Git history. Ignore rules alone do not remove tracked or historical files.
+```powershell
+python -m venv .test-venv
+.\.test-venv\Scripts\python -m pip install -r requirements-test.txt
+.\.test-venv\Scripts\python -m pytest tests -q
+```
 
-## Validation and known limitations
+The revision passed **43 synthetic tests** on Python 3.11.9. They cover authentication, disabled storage, body and image limits, disguised image formats, redacted errors, cancelled-request serialization, CSV schema/formula handling, date validation, archive path/link/size attacks, checksum enforcement, verified TLS configuration and actual OpenCV perspective transforms with substituted corner predictions. The isolated test environment passed `pip check`.
 
-The reviewed snapshot passed Python syntax parsing and isolated checks of the field parser using synthetic text. These checks confirmed placeholder behavior, absent English-name extraction, acceptance of invalid date-shaped strings, and dependence on reversed Arabic tokens. They did not validate OCR accuracy, corner-detection quality, deployment, dependency resolution, concurrency, or performance.
+Tests substitute OCR and ONNX inference and mock downloader network responses. They do **not** establish OCR accuracy, model compatibility, live vendor availability, full dependency security, browser integration, Docker functionality, throughput, or public deployment readiness. The test runner emitted one upstream warning about its HTTP client integration.
 
-No automated test suite or accuracy benchmark is included. Corner predictions lack confidence and geometry validation, which can produce failed or oversized perspective transforms. The parser is tied to specific output patterns and is not a general multilingual ID parser. Outdated documentation for the former remote VLM architecture is excluded from this clean distribution.
+## Deployment and privacy boundaries
 
-## License and model provenance
+Keep this service private while validating it. A public deployment still needs HTTPS, gateway request/rate limits, process-level memory/CPU limits and timeouts, monitoring without personal payloads, and an operational access/retention policy. The application cannot forcibly terminate a stuck native inference thread. An authenticated slow upload is bounded, but application controls do not replace network-level protections.
 
-No project license file was found in the reviewed snapshot. Source-code licensing and the provenance and redistribution terms of model files must be established before distribution. Third-party dependencies and model assets retain their respective terms.
+CSV storage, if enabled, remains plaintext and accessible to anyone with the service key or filesystem permissions. Unix-style restrictive creation permissions are used; Windows access permissions must be configured separately. Upload parsing may spool to temporary disk. Third-party libraries, reverse proxies, crash dumps and system backups require their own privacy review.
+
+The parser remains layout-specific and discards OCR confidence information. No benchmark or guarantee of extraction quality is provided. Keep real ID records, keys and model files out of both source uploads and Git history.
+
+The archive handling follows the risk categories in [Python's tarfile security guidance](https://docs.python.org/3/library/tarfile.html#extraction-filters); authentication comparisons use the constant-time comparison approach described in [FastAPI's security documentation](https://fastapi.tiangolo.com/advanced/security/http-basic-auth/). This project uses bearer keys, not HTTP Basic authentication.

@@ -1,15 +1,19 @@
-services:
-  id-scanner-gemini:
-    build: .
-    ports:
-      - "8000:8000"
-    environment:
-      - OUTPUT_PATH=/app/data 
-    volumes:
-
-      - ./data:/app/data
-
-      - hf_cache:/root/.cache/huggingface
-
-volumes:
-  hf_cache:
+services:
+  id-scanner:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      ID_OCR_API_KEY: ${ID_OCR_API_KEY:?Set a random API key of at least 32 characters}
+      STORE_RECORDS: "false"
+      ONNX_MODEL_PATH: /app/models/corner_detector.onnx
+      PADDLE_MODEL_PATH: /app/models/paddle
+    volumes:
+      - ./models:/app/models:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

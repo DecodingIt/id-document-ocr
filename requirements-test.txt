@@ -1,0 +1,8 @@
+# Lightweight security tests: no PaddleOCR or ONNX model installation required.
+fastapi>=0.115.0
+httpx>=0.27.0
+python-multipart>=0.0.12
+Pillow>=10.4.0
+numpy>=1.26,<2.0
+opencv-python-headless>=4.8,<4.12
+pytest>=8.0

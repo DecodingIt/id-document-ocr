@@ -1,88 +1,79 @@
-import uuid
 import asyncio
-import logging
+import uuid
+import warnings
+from datetime import datetime, timezone
 from io import BytesIO
-from datetime import datetime
-
-from fastapi import APIRouter, File, UploadFile, HTTPException, Depends
-from PIL import Image
-
-from api.dependencies import get_ocr_client, get_image_processor, PaddleOCRClient, ImageProcessor
+from threading import Lock
+from fastapi import APIRouter, File, UploadFile, HTTPException, Query
+from PIL import Image, ImageOps
+from api.dependencies import get_ocr_client, get_image_processor
+from config import MAX_UPLOAD_BYTES, MAX_IMAGE_PIXELS, STORE_RECORDS
 from services.data_service import parse_id_data, save_to_csv, get_all_records
 
-logger = logging.getLogger(__name__)
-
 router = APIRouter()
+inference_lock = Lock()
 
-def process_image_sync(file_bytes: bytes) -> Image.Image:
-    """Open image bytes → PIL RGB image (runs in a threadpool)."""
-    return Image.open(BytesIO(file_bytes)).convert("RGB")
+def process_image_sync(file_bytes):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', Image.DecompressionBombWarning)
+        with Image.open(BytesIO(file_bytes)) as image:
+            if image.format not in {'JPEG', 'PNG'} or getattr(image, 'n_frames', 1) != 1:
+                raise ValueError('Unsupported image.')
+            width, height = image.size
+            if min(width, height) < 32 or width * height > MAX_IMAGE_PIXELS:
+                raise ValueError('Invalid image dimensions.')
+            return ImageOps.exif_transpose(image).convert('RGB')
 
-@router.post("/extract/")
-async def extract_id(
-    file: UploadFile = File(...),
-    ocr_client: PaddleOCRClient = Depends(get_ocr_client),
-    image_processor: ImageProcessor = Depends(get_image_processor)
-):
-    """Receive an ID card image, process with ONNX, run OCR, and return structured data."""
-    if not file.content_type.startswith("image/"):
-        raise HTTPException(
-            status_code=400, detail="Must upload an image file."
-        )
-
-    file_bytes = await file.read()
+def run_pipeline(file_bytes):
+    # Native inference retains this lock even when the client disconnects.
+    if not inference_lock.acquire(blocking=False):
+        raise HTTPException(503, 'OCR busy. Try again later.')
     try:
-        raw_image = await asyncio.to_thread(process_image_sync, file_bytes)
+        try:
+            image = process_image_sync(file_bytes)
+        except Exception:
+            raise HTTPException(400, 'Invalid image; use a single JPEG or PNG within the limits.') from None
+        try:
+            processed = get_image_processor().process(image, 15)
+            raw_text = get_ocr_client().extract_text_sync(processed)
+            if not raw_text.strip():
+                raise HTTPException(422, 'No readable text found.')
+            data = parse_id_data(raw_text)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(503, 'Image processing unavailable or failed.') from None
+        scan_id = str(uuid.uuid4())
+        timestamp = datetime.now(timezone.utc).isoformat()
+        filename = f'{scan_id}.image'
+        status = 'Disabled'
+        if STORE_RECORDS:
+            try:
+                status = save_to_csv(scan_id, timestamp, filename, data)
+            except Exception:
+                raise HTTPException(503, 'Record could not be saved.') from None
+        return {'scan_id': scan_id, 'filename': filename, 'extracted_data': data,
+                'timestamp': timestamp, 'csv_save_status': status}
+    finally:
+        inference_lock.release()
+
+@router.post('/extract/')
+async def extract_id(file: UploadFile = File(...)):
+    try:
+        if file.content_type not in {'image/jpeg', 'image/png'}:
+            raise HTTPException(400, 'Use a JPEG or PNG image.')
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, 'Image too large.')
+        return await asyncio.to_thread(run_pipeline, data)
+    finally:
+        await file.close()
+
+@router.get('/records/')
+def get_records(limit: int = Query(100, ge=1, le=100), offset: int = Query(0, ge=0)):
+    if not STORE_RECORDS:
+        raise HTTPException(404, 'Record storage is disabled.')
+    try:
+        return {'records': get_all_records(limit, offset)}
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid image file.")
-
-    # 1. Localization & Alignment (ONNX + OpenCV)
-    try:
-        processed_image = await asyncio.to_thread(image_processor.process, raw_image, 15)
-    except Exception as e:
-        logger.error(f"Image preprocessing failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Image preprocessing failed: {e}")
-
-    # 2. OCR Extraction (PaddleOCR)
-    try:
-        results = await ocr_client.extract_text([processed_image])
-        if not results:
-            raise ValueError("No results returned from model")
-        raw_text = results[0]
-    except Exception as e:
-        logger.error(f"OCR extraction failed: {e}")
-        raise HTTPException(status_code=500, detail=f"OCR extraction failed: {e}")
-
-    # 3. Data Parsing & Cleanup
-    try:
-        extracted_data = parse_id_data(raw_text)
-    except Exception as e:
-        logger.error(f"Data parsing failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Data parsing failed: {e}")
-
-    # 4. Save to DB/CSV
-    scan_id = str(uuid.uuid4())
-    current_time = datetime.now().isoformat()
-    save_status = await asyncio.to_thread(
-        save_to_csv, scan_id, current_time, file.filename, extracted_data
-    )
-
-    return {
-        "scan_id":        scan_id,
-        "filename":       file.filename,
-        "extracted_data": extracted_data,
-        "timestamp":      current_time,
-        "csv_save_status": save_status,
-    }
-
-
-@router.get("/records/")
-def get_records():
-    """Return all saved extraction records from the CSV log."""
-    try:
-        records = get_all_records()
-        return {"records": records}
-    except Exception as e:
-        raise HTTPException(
-            status_code=500, detail="Failed to retrieve records."
-        )
+        raise HTTPException(503, 'Records unavailable.') from None

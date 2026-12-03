@@ -1,34 +1,21 @@
-import os
 import csv
+import os
 import re
-import logging
-from html.parser import HTMLParser
+from datetime import datetime
+from pathlib import Path
 from threading import Lock
-from config import CSV_LOG_FILE
-
-logger = logging.getLogger(__name__)
+from config import CSV_LOG_FILE, MAX_RECORDS, MAX_CSV_BYTES
 csv_lock = Lock()
-
-
-class HTMLStripper(HTMLParser):
-    """Strip HTML tags from Chandra's structured output → plain text."""
-    def __init__(self):
-        super().__init__()
-        self._parts: list[str] = []
-
-    def handle_data(self, data: str):
-        self._parts.append(data)
-
-    def get_text(self) -> str:
-        return "\n".join(p.strip() for p in self._parts if p.strip())
-
+FIELDS = ['Scan ID', 'Timestamp', 'Filename', 'National Number', 'Gender',
+          'Date of Birth', 'Place of Birth', 'English Name', 'Arabic Name']
+KEYS = ['National_Number', 'Gender', 'Date_of_Birth', 'Place_of_Birth',
+        'English_Name', 'Arabic_Name']
 
 def parse_id_data(raw_text: str) -> dict:
     """
     Step 1 – Clean text.
     Step 2 – Extract ID fields using robust heuristics for PaddleOCR's LTR Arabic output.
     """
-    logger.info(f"Plain text:\n{raw_text}")
 
     extracted: dict = {
         "National_Number": "N/A",
@@ -54,7 +41,11 @@ def parse_id_data(raw_text: str) -> dict:
     # e.g., 12/01/2000
     m = re.search(r'(\d{2}[/.\-]\d{2}[/.\-]\d{4})', raw_text)
     if m:
-        extracted["Date_of_Birth"] = m.group(1)
+        try:
+            datetime.strptime(re.sub(r"[.\-]", "/", m.group(1)), "%d/%m/%Y")
+            extracted["Date_of_Birth"] = m.group(1)
+        except ValueError:
+            pass
 
     # 4. Place of Birth — look for reversed "الولادة" (ةدالولا)
     # Format usually: نامع:ةدالولا (Amman : Birthplace)
@@ -84,48 +75,57 @@ def parse_id_data(raw_text: str) -> dict:
     return extracted
 
 
-def save_to_csv(
-    scan_id: str, timestamp: str, filename: str, data: dict
-) -> str:
-    """Append one extraction record to the CSV log (runs in a threadpool)."""
-    try:
-        with csv_lock:
-            file_exists = os.path.isfile(CSV_LOG_FILE)
-            with open(
-                CSV_LOG_FILE, mode='a', newline='', encoding='utf-8-sig'
-            ) as f:
-                writer = csv.writer(f)
-                if not file_exists:
-                    writer.writerow([
-                        "Scan ID", "Timestamp", "Filename",
-                        "National Number", "Gender", "Date of Birth",
-                        "Place of Birth", "English Name", "Arabic Name",
-                    ])
-                writer.writerow([
-                    scan_id, timestamp, filename,
-                    data.get("National_Number", "N/A"),
-                    data.get("Gender",          "N/A"),
-                    data.get("Date_of_Birth",   "N/A"),
-                    data.get("Place_of_Birth",  "N/A"),
-                    data.get("English_Name",    "N/A"),
-                    data.get("Arabic_Name",     "N/A"),
-                ])
-                f.flush()
-                os.fsync(f.fileno())
-        return "Success"
-    except Exception as e:
-        logger.error(f"CSV save failed: {e}")
-        return f"FAILED: {e}"
+def safe_cell(value):
+    value = str(value)
+    if len(value) > 1024:
+        raise ValueError('Record field too long.')
+    if value.lstrip().startswith(('=', '+', '-', '@')) or value.startswith(('\t', '\r', '\n')):
+        return "'" + value
+    return value
 
-def get_all_records() -> list:
-    """Return all saved extraction records from the CSV log."""
-    try:
-        with csv_lock:
-            if not os.path.isfile(CSV_LOG_FILE):
-                return []
-            with open(CSV_LOG_FILE, mode='r', encoding='utf-8-sig') as f:
-                records = list(csv.DictReader(f))
-        return records
-    except Exception as e:
-        logger.error(f"CSV read failed: {e}")
-        raise
+
+def _read_rows():
+    path = Path(CSV_LOG_FILE)
+    if not path.exists():
+        return []
+    if path.stat().st_size > MAX_CSV_BYTES:
+        raise ValueError('Record store is too large.')
+    with path.open(newline='', encoding='utf-8-sig') as file:
+        reader = csv.reader(file)
+        if next(reader, None) != FIELDS:
+            raise ValueError('Invalid record schema.')
+        rows = []
+        for row in reader:
+            if len(row) != len(FIELDS) or len(rows) >= MAX_RECORDS:
+                raise ValueError('Invalid or oversized record store.')
+            rows.append(row)
+    return rows
+
+
+def save_to_csv(scan_id, timestamp, filename, data):
+    # Single-process use only; deploy exactly one application worker.
+    with csv_lock:
+        rows = _read_rows()
+        if len(rows) >= MAX_RECORDS:
+            raise ValueError('Record capacity reached.')
+        row = [safe_cell(v) for v in [scan_id, timestamp, filename] +
+               [data.get(key, 'N/A') for key in KEYS]]
+        path = Path(CSV_LOG_FILE)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        new = not path.exists()
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, 'a', newline='', encoding='utf-8-sig') as file:
+            writer = csv.writer(file)
+            if new:
+                writer.writerow(FIELDS)
+            writer.writerow(row)
+            file.flush()
+            os.fsync(file.fileno())
+    return 'Success'
+
+
+def get_all_records(limit=100, offset=0):
+    if not 1 <= limit <= 100 or offset < 0:
+        raise ValueError('Invalid pagination.')
+    with csv_lock:
+        return [dict(zip(FIELDS, row)) for row in _read_rows()[offset:offset+limit]]

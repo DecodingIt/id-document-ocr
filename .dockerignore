@@ -22,3 +22,10 @@ coverage.xml
 docs/
 *.md
 data/
+
+models/
+local-test-data/
+tests/
+.pytest_cache/
+
+.test-venv/

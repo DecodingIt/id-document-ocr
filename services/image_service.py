@@ -25,14 +25,14 @@ class ImageProcessor:
     def resize_longest_max_size(self, image: np.ndarray, max_size=224):
         height, width = image.shape[:2]
         ratio = max_size / max(width, height)
-        new_width = int(width * ratio)
-        new_height = int(height * ratio)
+        new_width = max(1, int(width * ratio))
+        new_height = max(1, int(height * ratio))
         return cv2.resize(image, (new_width, new_height), cv2.INTER_LINEAR)
 
     def pad_if_needed(self, image: np.ndarray, target_size: int):
         height, width, _ = image.shape
-        y0 = abs((height - target_size) // 2)
-        x0 = abs((width - target_size) // 2)
+        y0 = (target_size - height) // 2
+        x0 = (target_size - width) // 2
         
         background = np.zeros((target_size, target_size, 3), dtype="uint8")
         background[y0:(y0 + height), x0:(x0 + width), :] = image
@@ -104,9 +104,23 @@ class ImageProcessor:
         crop_keypoints = self.centercrop_keypoints(output_keypoints, h_small, w_small, self.image_size, self.image_size)
         large_keypoints = self.resize_keypoints(crop_keypoints, h_small, w_small, h, w)
 
+        points = np.asarray(large_keypoints, dtype=np.float32)
+        if points.shape != (4, 2) or not np.isfinite(points).all():
+            raise ValueError("Invalid corners.")
+        if (points[:, 0] < 0).any() or (points[:, 0] >= w).any() or (points[:, 1] < 0).any() or (points[:, 1] >= h).any():
+            raise ValueError("Corners outside image.")
+        if not cv2.isContourConvex(points) or abs(cv2.contourArea(points)) < 0.01 * w * h:
+            raise ValueError("Degenerate document geometry.")
+        if any(self.point_dist(points[i], points[(i+1) % 4]) < 4 for i in range(4)):
+            raise ValueError("Document edges too short.")
+        if not 0 <= padding <= 64:
+            raise ValueError("Invalid padding.")
+
         # 4. Warp perspective with padding
         persp_h = 1024
         persp_asp = self.receipt_asp_ratio(large_keypoints, mode="max")
+        if not 0.25 <= persp_asp <= 4.0:
+            raise ValueError("Document aspect ratio outside limits.")
         persp_w = int(persp_asp * persp_h)
 
         origin_points = np.float32([[x, y] for x, y in large_keypoints])
